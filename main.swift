@@ -1,6 +1,36 @@
 import AppKit
 import Foundation
 
+// MARK: - Logging
+
+let logURL: URL = {
+    let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/ClaudeUsage")
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir.appendingPathComponent("usage.log")
+}()
+var deepLog: Bool { UserDefaults.standard.bool(forKey: "deepLog") }
+let logQueue = DispatchQueue(label: "log")
+
+/// deep = true: nur schreiben, wenn Deep-Log aktiv ist
+func log(_ msg: String, deep: Bool = false) {
+    if deep && !deepLog { return }
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    let line = "\(f.string(from: Date())) \(deep ? "[deep] " : "")\(msg)\n"
+    logQueue.async {
+        if let h = try? FileHandle(forWritingTo: logURL) {
+            h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close()
+        } else {
+            try? Data(line.utf8).write(to: logURL)
+        }
+        // Log auf ca. 1 MB begrenzen
+        if let a = try? FileManager.default.attributesOfItem(atPath: logURL.path), (a[.size] as? Int ?? 0) > 1_000_000,
+           let d = try? Data(contentsOf: logURL) {
+            try? d.suffix(500_000).write(to: logURL)
+        }
+    }
+}
+
 // MARK: - Datenabruf
 
 struct Usage {
@@ -26,6 +56,10 @@ func readToken() throws -> String {
           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
           let oauth = json["claudeAiOauth"] as? [String: Any],
           let token = oauth["accessToken"] as? String else { throw UsageError.noToken }
+    if let ms = (oauth["expiresAt"] as? NSNumber)?.doubleValue {
+        let exp = Date(timeIntervalSince1970: ms / 1000)
+        log("Token-Ablauf: \(exp) (in \(Int(exp.timeIntervalSinceNow / 60)) min), Subscription: \(oauth["subscriptionType"] ?? "?")", deep: true)
+    }
     return token
 }
 
@@ -47,11 +81,21 @@ func fetchUsage(completion: @escaping (Result<Usage, Error>) -> Void) {
             req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
             req.timeoutInterval = 15
             URLSession.shared.dataTask(with: req) { data, resp, err in
-                if let err = err { return completion(.failure(err)) }
+                if let err = err {
+                    log("Netzwerkfehler: \(err.localizedDescription)")
+                    return completion(.failure(err))
+                }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                log("Abruf: HTTP \(code)")
+                if deepLog, let h = resp as? HTTPURLResponse {
+                    let hdrs = h.allHeaderFields.map { "\($0.key): \($0.value)" }.sorted().joined(separator: " | ")
+                    log("Antwort-Header: \(hdrs)", deep: true)
+                    let body = String(data: data ?? Data(), encoding: .utf8) ?? "<binär>"
+                    log("Antwort-Body: \(body.prefix(2000))", deep: true)
+                }
                 if code == 429 {
                     let ra = Double((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 600
-                    return completion(.failure(UsageError.rateLimited(max(ra, 300))))
+                    return completion(.failure(UsageError.rateLimited(max(ra, 1800))))
                 }
                 guard code == 200, let data = data else { return completion(.failure(UsageError.http(code))) }
                 guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -82,11 +126,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     var timer: Timer?
     var nextFetch = Date.distantPast
-    let interval: TimeInterval = 300
+    let interval: TimeInterval = 900
     var last: Usage?
     var mode: Int = UserDefaults.standard.integer(forKey: "mode")  // 0 = Zahlen, 1 = Totenkopf
     let modeItems = [NSMenuItem(title: "Anzeige: Zahlen", action: nil, keyEquivalent: ""),
                      NSMenuItem(title: "Anzeige: Totenkopf-Tacho", action: nil, keyEquivalent: "")]
+
+    let deepItem = NSMenuItem(title: "Deep-Log (Debugging)", action: nil, keyEquivalent: "")
+    let openLogItem = NSMenuItem(title: "Logs öffnen", action: nil, keyEquivalent: "")
+
+    @objc func toggleDeep() {
+        let on = !deepLog
+        UserDefaults.standard.set(on, forKey: "deepLog")
+        deepItem.state = on ? .on : .off
+        log("Deep-Log \(on ? "aktiviert" : "deaktiviert")")
+    }
+
+    @objc func openLogs() {
+        if !FileManager.default.fileExists(atPath: logURL.path) { log("Log angelegt") }
+        logQueue.sync {}
+        NSWorkspace.shared.open(logURL)
+    }
 
     func updateIcon() {
         item.button?.image = mode == 0
@@ -111,12 +171,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(mi)
         }
         menu.addItem(.separator())
+        deepItem.action = #selector(toggleDeep); deepItem.target = self
+        deepItem.state = deepLog ? .on : .off
+        openLogItem.action = #selector(openLogs); openLogItem.target = self
+        menu.addItem(deepItem)
+        menu.addItem(openLogItem)
+        menu.addItem(.separator())
         let r = NSMenuItem(title: "Aktualisieren", action: #selector(refresh), keyEquivalent: "r")
         r.target = self
         menu.addItem(r)
         let q = NSMenuItem(title: "Beenden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(q)
         item.menu = menu
+        log("App gestartet, Deep-Log: \(deepLog ? "an" : "aus")")
         updateIcon()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refresh() }
@@ -125,6 +192,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func refresh() {
         if Date() < nextFetch {
             let f = DateFormatter(); f.timeStyle = .short
+            log("Übersprungen (pausiert bis \(nextFetch))", deep: true)
             statusLine.title = "Pausiert bis \(f.string(from: nextFetch)) (Rate-Limit)"
             return
         }

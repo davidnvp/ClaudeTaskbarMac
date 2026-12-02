@@ -10,7 +10,7 @@ struct Usage {
     var sevenDayReset: Date?
 }
 
-enum UsageError: Error { case noToken, http(Int), parse }
+enum UsageError: Error { case noToken, http(Int), rateLimited(TimeInterval), parse }
 
 func readToken() throws -> String {
     let p = Process()
@@ -49,6 +49,10 @@ func fetchUsage(completion: @escaping (Result<Usage, Error>) -> Void) {
             URLSession.shared.dataTask(with: req) { data, resp, err in
                 if let err = err { return completion(.failure(err)) }
                 let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if code == 429 {
+                    let ra = Double((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 600
+                    return completion(.failure(UsageError.rateLimited(max(ra, 300))))
+                }
                 guard code == 200, let data = data else { return completion(.failure(UsageError.http(code))) }
                 guard let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                     return completion(.failure(UsageError.parse))
@@ -77,11 +81,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let sevenItem = NSMenuItem(title: "Woche: …", action: nil, keyEquivalent: "")
     let statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
     var timer: Timer?
+    var nextFetch = Date.distantPast
+    let interval: TimeInterval = 300
+    var last: Usage?
+    var mode: Int = UserDefaults.standard.integer(forKey: "mode")  // 0 = Zahlen, 1 = Totenkopf
+    let modeItems = [NSMenuItem(title: "Anzeige: Zahlen", action: nil, keyEquivalent: ""),
+                     NSMenuItem(title: "Anzeige: Totenkopf-Tacho", action: nil, keyEquivalent: "")]
+
+    func updateIcon() {
+        item.button?.image = mode == 0
+            ? renderText(five: last?.fiveHour, seven: last?.sevenDay)
+            : renderSkull(five: last?.fiveHour, seven: last?.sevenDay)
+        for (i, mi) in modeItems.enumerated() { mi.state = i == mode ? .on : .off }
+    }
+
+    @objc func setMode(_ sender: NSMenuItem) {
+        mode = sender.tag
+        UserDefaults.standard.set(mode, forKey: "mode")
+        updateIcon()
+    }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         menu.addItem(fiveItem)
         menu.addItem(sevenItem)
         menu.addItem(statusLine)
+        menu.addItem(.separator())
+        for (i, mi) in modeItems.enumerated() {
+            mi.tag = i; mi.action = #selector(setMode(_:)); mi.target = self
+            menu.addItem(mi)
+        }
         menu.addItem(.separator())
         let r = NSMenuItem(title: "Aktualisieren", action: #selector(refresh), keyEquivalent: "r")
         r.target = self
@@ -89,24 +117,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let q = NSMenuItem(title: "Beenden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(q)
         item.menu = menu
-        item.button?.image = render(five: nil, seven: nil)
+        updateIcon()
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.refresh() }
     }
 
     @objc func refresh() {
+        if Date() < nextFetch {
+            let f = DateFormatter(); f.timeStyle = .short
+            statusLine.title = "Pausiert bis \(f.string(from: nextFetch)) (Rate-Limit)"
+            return
+        }
+        nextFetch = Date().addingTimeInterval(interval)
         fetchUsage { [weak self] result in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 switch result {
                 case .success(let u):
-                    self.item.button?.image = self.render(five: u.fiveHour, seven: u.sevenDay)
+                    self.last = u
+                    self.updateIcon()
                     self.fiveItem.title = "5h-Limit: \(Int(u.fiveHour.rounded()))%" + self.resetText(u.fiveHourReset)
                     self.sevenItem.title = "Woche: \(Int(u.sevenDay.rounded()))%" + self.resetText(u.sevenDayReset)
                     let f = DateFormatter(); f.timeStyle = .short
                     self.statusLine.title = "Stand: \(f.string(from: Date()))"
                 case .failure(let e):
-                    self.item.button?.image = self.render(five: nil, seven: nil)
+                    if case UsageError.rateLimited(let wait) = e {
+                        self.nextFetch = Date().addingTimeInterval(wait)
+                    }
+                    self.updateIcon()   // letzte Werte bleiben stehen
                     self.statusLine.title = "Fehler: \(self.describe(e))"
                 }
             }
@@ -118,6 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             switch u {
             case .noToken: return "Kein Claude-Code-Login im Schlüsselbund"
             case .http(let c): return "HTTP \(c) (ggf. in Claude Code neu einloggen)"
+            case .rateLimited: return "Zu viele Anfragen (429), versuche es später erneut"
             case .parse: return "Antwort nicht lesbar"
             }
         }
@@ -152,12 +191,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return out
     }
 
-    func render(five: Double?, seven: Double?) -> NSImage {
+    func renderText(five: Double?, seven: Double?) -> NSImage {
         let t = line("5h", five), b = line("7d", seven)
         let w = ceil(max(t.size().width, b.size().width)) + 2
         let img = NSImage(size: NSSize(width: w, height: 22), flipped: false) { _ in
             t.draw(at: NSPoint(x: 1, y: 11))
             b.draw(at: NSPoint(x: 1, y: 0))
+            return true
+        }
+        img.isTemplate = false
+        return img
+    }
+
+    func renderSkull(five: Double?, seven: Double?) -> NSImage {
+        let beige = NSColor(srgbRed: 0.94, green: 0.93, blue: 0.90, alpha: 1)
+        let orange = NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1)
+        let pct = CGFloat(min(100, max(0, five ?? 0))) / 100
+        let sw: CGFloat = 13.5
+        let gx = sw + 3.4 + 11   // Mittelpunkt des Tachos
+        let img = NSImage(size: NSSize(width: gx + 12, height: 22), flipped: false) { _ in
+            // Totenkopf (gezeichnet), flacher
+            let cx = sw / 2
+            let sk = NSBezierPath(ovalIn: NSRect(x: cx - 6.25, y: 8, width: 12.5, height: 10.5))
+            sk.append(NSBezierPath(roundedRect: NSRect(x: cx - 3.7, y: 3.5, width: 7.4, height: 7), xRadius: 1.6, yRadius: 1.6))
+            beige.setFill()
+            sk.fill()
+            NSGraphicsContext.current?.compositingOperation = .clear
+            NSBezierPath(ovalIn: NSRect(x: cx - 4.3, y: 9.6, width: 3.7, height: 4.0)).fill()
+            NSBezierPath(ovalIn: NSRect(x: cx + 0.6, y: 9.6, width: 3.7, height: 4.0)).fill()
+            let nose = NSBezierPath()
+            nose.move(to: NSPoint(x: cx, y: 8.8))
+            nose.line(to: NSPoint(x: cx - 1.2, y: 6.9))
+            nose.line(to: NSPoint(x: cx + 1.2, y: 6.9))
+            nose.close()
+            nose.fill()
+            for k in [-1.4, 0.0, 1.4] {
+                NSBezierPath(rect: NSRect(x: cx + CGFloat(k) - 0.3, y: 3.5, width: 0.6, height: 2.6)).fill()
+            }
+            NSGraphicsContext.current?.compositingOperation = .sourceOver
+
+            // Tacho-Bogen (270°, unten offen) wie im Vorbild
+            let c = NSPoint(x: gx, y: 11), R: CGFloat = 9.5
+            let track = NSBezierPath()
+            track.appendArc(withCenter: c, radius: R, startAngle: 225, endAngle: -45, clockwise: true)
+            track.lineWidth = 1.8; track.lineCapStyle = .round
+            beige.withAlphaComponent(0.35).setStroke()
+            track.stroke()
+            if pct > 0.005 {
+                let prog = NSBezierPath()
+                prog.appendArc(withCenter: c, radius: R, startAngle: 225, endAngle: 225 - 270 * pct, clockwise: true)
+                prog.lineWidth = 1.8; prog.lineCapStyle = .round
+                orange.setStroke()
+                prog.stroke()
+            }
+
+            // Kleiner, schlanker, massiver Wassertropfen in der Mitte
+            let r: CGFloat = 1.9, bottom: CGFloat = 7.0, top: CGFloat = 15.0
+            let cy = bottom + r
+            let drop = NSBezierPath()
+            drop.move(to: NSPoint(x: gx, y: top))
+            drop.curve(to: NSPoint(x: gx - r, y: cy), controlPoint1: NSPoint(x: gx - 0.4, y: top - 3), controlPoint2: NSPoint(x: gx - r, y: cy + 2))
+            drop.appendArc(withCenter: NSPoint(x: gx, y: cy), radius: r, startAngle: 180, endAngle: 360)
+            drop.curve(to: NSPoint(x: gx, y: top), controlPoint1: NSPoint(x: gx + r, y: cy + 2), controlPoint2: NSPoint(x: gx + 0.4, y: top - 3))
+            drop.close()
+            orange.setFill()
+            drop.fill()
             return true
         }
         img.isTemplate = false
